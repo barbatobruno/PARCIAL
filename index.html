@@ -405,6 +405,17 @@ async function hash(txt,sal){
 }
 const novoSal=()=>Math.random().toString(36).slice(2,12);
 
+/* idade (em anos) a partir da data de nascimento YYYY-MM-DD */
+function idadeDe(nasc){
+  if(!nasc)return null;
+  const d=new Date(nasc+'T00:00:00'); if(isNaN(d))return null;
+  const h=new Date(); let a=h.getFullYear()-d.getFullYear();
+  const m=h.getMonth()-d.getMonth(); if(m<0||(m===0&&h.getDate()<d.getDate()))a--;
+  return a;
+}
+/* idade para exibir — calcula do nascimento; cai para o campo antigo se preciso */
+function anos(u){ const a=idadeDe(u&&u.nascimento); return a!=null?a:((u&&u.idade!=null)?u.idade:'—'); }
+
 /* =====================================================================
    AUTENTICAÇÃO
    ===================================================================== */
@@ -426,12 +437,12 @@ function traduzErroFB(code){
    valida CPF/código/equipe — assim as liberações não precisam ficar públicas.
    Se a validação falhar, a conta recém-criada é removida. */
 async function cadastrarFB(dados){
-  const {perfil,equipe,nome,email,idade,telefone,senha,senha2,tipo,cpf,codigoPro,nivel}=dados;
+  const {perfil,equipe,nome,email,nascimento,telefone,senha,senha2,tipo,cpf,codigoPro,nivel}=dados;
   if(!equipe)return toast('Informe o nome da equipe');
   if(!nome||nome.split(/\s+/).length<2)return toast('Informe nome e sobrenome');
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))return toast('E-mail inválido');
-  const id=parseInt(idade,10);
-  if(!id||id<8||id>110)return toast('Idade inválida');
+  const id=idadeDe(nascimento);
+  if(!nascimento||id==null||id<8||id>110)return toast('Data de nascimento inválida');
   if(!telValido(telefone))return toast('Telefone inválido — use DDD + número');
   if(!senha||senha.length<6)return toast('A senha precisa de ao menos 6 caracteres');
   if(senha!==senha2)return toast('As senhas não conferem');
@@ -474,7 +485,7 @@ async function cadastrarFB(dados){
   /* o id do perfil é o uid do Firebase — é ele que amarra a privacidade
      dos dados PRO (só o dono lê pro_<uid>). */
   const u={id:cred.user.uid,perfil,equipe:eqSlug,equipeNome:eq?eq.nome:equipe.trim(),nome:nome.trim(),
-    email:em,idade:id,telefone:soDig(telefone),
+    email:em,nascimento,idade:id,telefone:soDig(telefone),
     tipo:perfil==='tecnico'?null:(tipo||'piscina'),cpf:cpfLimpo(cpf||''),
     nivel:perfil==='tecnico'?null:nivelFinal,ativo:true,criadoEm:Date.now()};
   await DB.set(kUser(u.email),u);
@@ -495,12 +506,12 @@ async function autenticarFB(email,senha){
 
 async function cadastrar(dados){
   if(FB)return cadastrarFB(dados);
-  const {perfil,equipe,nome,email,idade,telefone,senha,senha2,tipo,cpf,codigoPro,nivel}=dados;
+  const {perfil,equipe,nome,email,nascimento,telefone,senha,senha2,tipo,cpf,codigoPro,nivel}=dados;
   if(!equipe)return toast('Informe o nome da equipe');
   if(!nome||nome.split(/\s+/).length<2)return toast('Informe nome e sobrenome');
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))return toast('E-mail inválido');
-  const id=parseInt(idade,10);
-  if(!id||id<8||id>110)return toast('Idade inválida');
+  const id=idadeDe(nascimento);
+  if(!nascimento||id==null||id<8||id>110)return toast('Data de nascimento inválida');
   if(!telValido(telefone))return toast('Telefone inválido — use DDD + número');
   if(!senha||senha.length<6)return toast('A senha precisa de ao menos 6 caracteres');
   if(senha!==senha2)return toast('As senhas não conferem');
@@ -540,7 +551,7 @@ async function cadastrar(dados){
 
   const sal=novoSal();
   const u={id:uid(),perfil,equipe:eqSlug,equipeNome:eq?eq.nome:equipe.trim(),nome:nome.trim(),
-    email:email.toLowerCase(),idade:id,telefone:soDig(telefone),sal,senha:await hash(senha,sal),
+    email:email.toLowerCase(),nascimento,idade:id,telefone:soDig(telefone),sal,senha:await hash(senha,sal),
     tipo:perfil==='tecnico'?null:(tipo||'piscina'),cpf:cpfLimpo(cpf||''),nivel:perfil==='tecnico'?null:nivelFinal,
     ativo:true,criadoEm:Date.now()};
   await DB.set(kUser(u.email),u);
@@ -560,8 +571,13 @@ async function autenticar(email,senha){
 async function entrarSessao(u){
   S.u=u; await DB.set('sessao',{email:u.email},false);
   S.eq=await DB.get(kEq(u.equipe));
-  S.vista='app'; S.aba='treinos'; S.sub=null; S.pilha=[];
+  S.vista='app'; S.aba='treinos'; S.sub=null; S.pilha=[]; S.gestao=false;
   await carregarDados(); ligarSincronia(); render();
+}
+/* PRO liga/desliga o chapéu de gestão da equipe */
+function alternarGestao(){
+  S.gestao=!S.gestao; S.aba='treinos'; S.sub=null; S.provaSel=null; S.atletaSel=null; S.treino=null; S.comp=null; S.pilha=[];
+  fecharSheet(); toast(S.gestao?'Modo gestão ativado':'Modo gestão desativado'); render();
 }
 async function sair(){
   await DB.set('sessao',null,false);
@@ -620,7 +636,7 @@ async function carregarDados(){
   const elenco=[];
   for(const em of emails){const u=await DB.get(kUser(em)); if(u&&u.perfil!=='tecnico')elenco.push(u)}
   S.elenco=elenco.sort((a,b)=>a.nome.localeCompare(b.nome));
-  const meus=S.u.perfil==='tecnico'?S.tridx:S.tridx.filter(t=>(t.para||[]).includes(S.u.id));
+  const meus=ehGestor()?S.tridx:S.tridx.filter(t=>(t.para||[]).includes(S.u.id));
   if(meus[0])S.treino=await DB.get(kTr(eq,meus[0].id));
   if(S.cidx[0])S.comp=await DB.get(kCmp(eq,S.cidx[0].id));
   if(S.u.perfil==='pro')S.pro=await DB.get(kPro(S.u.id))||{pbs:{},garmin:[],seco:[],resultados:[]};
@@ -712,7 +728,7 @@ function telaCadastro(){
     <div class="field"><label>Nome completo</label><input id="cdNome" autocapitalize="words" autocomplete="name" placeholder="Nome e sobrenome"></div>
     <div class="field"><label>E-mail</label><input id="cdEmail" type="email" inputmode="email" autocomplete="email" autocapitalize="none" autocorrect="off"></div>
     <div class="grid2">
-      <div class="field"><label>Idade</label><input id="cdIdade" type="number" inputmode="numeric" min="8" max="110" placeholder="42"></div>
+      <div class="field"><label>Data de nascimento</label><input id="cdNasc" type="date" max="${hoje()}"></div>
       <div class="field"><label>WhatsApp</label><input id="cdTel" type="tel" inputmode="tel" autocomplete="tel" placeholder="(67) 99999-9999"></div>
     </div>
     <div class="xs muted" style="margin:-4px 0 8px">Com o número cadastrado, os treinos e tempos vão direto para a sua conversa.</div>
@@ -739,7 +755,7 @@ function selTipo(t){TIPO=t;
   document.getElementById('tpB').classList.toggle('on',t==='aguas')}
 function enviarCadastro(){
   cadastrar({perfil:S.perfilEscolhido,equipe:val('cdEquipe'),nome:val('cdNome'),email:val('cdEmail'),
-    idade:val('cdIdade'),telefone:val('cdTel'),senha:val('cdSenha'),senha2:val('cdSenha2'),
+    nascimento:val('cdNasc'),telefone:val('cdTel'),senha:val('cdSenha'),senha2:val('cdSenha2'),
     tipo:TIPO,cpf:val('cdCpf'),codigoPro:val('cdPro')});
 }
 
@@ -748,7 +764,7 @@ function abrirConta(){
   if(!S.u)return;
   const u=S.u;
   sheet(`<h2>${esc(u.nome)}</h2>
-    <div class="small muted">${esc(u.email)} · ${u.idade} anos</div>
+    <div class="small muted">${esc(u.email)} · ${anos(u)} anos</div>
     <div class="chips" style="margin:10px 0 4px">
       <span class="tag ${u.perfil==='pro'?'y':u.perfil==='tecnico'?'w':'o'}">${u.perfil==='tecnico'?'técnico':u.perfil==='pro'?'atleta pro':'atleta'}</span>
       <span class="tag o">${esc(u.equipeNome)}</span>
@@ -768,6 +784,11 @@ function abrirConta(){
     ${u.perfil==='pro'?`<div class="sep"></div>
       <div class="note">Conta PRO independente. Ela não depende de liberação do técnico e continua funcionando mesmo que você troque de equipe.
       ${S.tecnico?`Técnico vinculado: <b>${esc(S.tecnico.nome)}</b>.`:'Nenhum técnico vinculado a esta equipe ainda — os treinos aparecem assim que ele criar a conta com o mesmo nome de equipe.'}</div>`:''}
+    ${u.perfil==='pro'?`<div class="sep"></div>
+      <div class="row" style="align-items:center;gap:10px">
+        <div class="grow"><b>Gestão da equipe</b>
+          <div class="xs muted">Ative para ajudar o técnico: liberar CPFs, montar treinos e lançar tempos de todos.</div></div>
+        <button class="sm ${S.gestao?'primary':''}" onclick="alternarGestao()">${S.gestao?'Ativada':'Ativar'}</button></div>`:''}
     <div class="sep"></div>
     <button class="full ghost" onclick="abrirModo()">Dados e backup</button>
     <button class="full danger" style="margin-top:9px" onclick="sair()">Sair da conta</button>
@@ -828,16 +849,18 @@ function render(){
   const pm=document.getElementById('pModo');
   if(pm){pm.textContent=MODO;pm.className='pill '+(EMREDE?'tec':'')}
   const b=document.getElementById('pRole');
-  b.textContent=S.u.perfil==='tecnico'?'técnico':(S.u.perfil==='pro'?'PRO':prim(S.u.nome));
+  b.textContent=S.u.perfil==='tecnico'?'técnico':(S.u.perfil==='pro'?(S.gestao?'PRO · gestão':'PRO'):prim(S.u.nome));
   b.className='pill '+(S.u.perfil==='pro'?'pro':S.u.perfil==='tecnico'?'tec':'');
   navBar();
-  const mapa=S.u.perfil==='tecnico'
+  const mapa=ehGestor()
     ?{treinos:telaTreinosTec,elenco:telaElenco,competicao:telaCompeticao}
     :{treinos:telaTreinosAtleta,competicao:telaCompAtleta,marcas:telaMarcas,garmin:telaGarmin,relatorio:telaRelatorio};
   app.innerHTML=(mapa[S.aba]||Object.values(mapa)[0])();
 }
+/* quem tem os poderes de gestão: o técnico sempre; o PRO quando liga o modo gestão */
+function ehGestor(){ return !!(S.u&&(S.u.perfil==='tecnico'||(S.u.perfil==='pro'&&S.gestao))); }
 function navBar(){
-  const abas=S.u.perfil==='tecnico'
+  const abas=ehGestor()
     ?[['treinos','≡','Treinos'],['elenco','◎','Elenco'],['competicao','▲','Competição']]
     :S.u.perfil==='pro'
       ?[['treinos','≡','Treinos'],['competicao','▲','Provas'],['marcas','★','Marcas'],['garmin','⌁','Garmin'],['relatorio','◈','Relatório']]
@@ -990,7 +1013,7 @@ async function abrirTreino(id){
 }
 
 function telaTreinoDetalhe(){
-  const t=S.treino,tec=S.u.perfil==='tecnico';
+  const t=S.treino,tec=ehGestor();
   const alvo=tec?S.elenco.filter(a=>(t.para||[]).includes(a.id)):[S.u];
   const at=S.atletaSel?alvo.find(a=>a.id===S.atletaSel):alvo[0];
   return`
@@ -1036,7 +1059,7 @@ function linhaSerie(t,i,at){
 }
 function abrirLancamento(itemId,atletaId){
   const t=S.treino,item=(t.blocos.flatMap(b=>b.itens)).find(i=>i.id===itemId);
-  const at=(S.u.perfil==='tecnico'?S.elenco:[S.u]).find(a=>a.id===atletaId)||S.u;
+  const at=(ehGestor()?S.elenco:[S.u]).find(a=>a.id===atletaId)||S.u;
   const r=(t.registros?.[atletaId]?.[itemId])||{tempos:[],parciais:[]};
   sheet(`<h2>${item.reps}×${item.dist} ${item.estilo}</h2>
     <div class="small muted">${esc(at.nome)}${item.parcial?` · parcial a cada ${item.dist/2}m`:''}</div>
@@ -1106,7 +1129,7 @@ function telaElenco(){
     return`<div class="blk"><h3>${n}</h3><div class="ln"></div><span class="xs muted">${g.length}</span></div>
       <div class="card tight">${g.map(a=>`<button class="lst" onclick="push();S.atletaSel='${a.id}';render()">
         <span class="av">${iniciais(a.nome)}</span>
-        <span class="grow"><b>${esc(a.nome)}</b><span class="xs muted" style="display:block">${a.idade} anos · ${a.tipo==='aguas'?'águas abertas':'piscina'}${a.perfil==='pro'?' · PRO':''}</span></span>
+        <span class="grow"><b>${esc(a.nome)}</b><span class="xs muted" style="display:block">${anos(a)} anos · ${a.tipo==='aguas'?'águas abertas':'piscina'}${a.perfil==='pro'?' · PRO':''}</span></span>
         <span class="tag o">›</span></button>`).join('')}</div>`}).join('')}
   ${S.elenco.filter(a=>a.ativo===false).length?`<div class="blk"><h3>Desativados</h3><div class="ln"></div></div>
     <div class="card tight">${S.elenco.filter(a=>a.ativo===false).map(a=>`<button class="lst" onclick="push();S.atletaSel='${a.id}';render()">
@@ -1154,7 +1177,8 @@ function telaAtletaDetalhe(){
   </div>
   <div class="card">
     <table><tbody>
-      <tr><td class="muted">Idade</td><td class="n">${a.idade}</td></tr>
+      <tr><td class="muted">Idade</td><td class="n">${anos(a)}</td></tr>
+      <tr><td class="muted">Nascimento</td><td class="n">${a.nascimento?brData(a.nascimento):'—'}</td></tr>
       <tr><td class="muted">CPF</td><td class="n">${cpfMasc(a.cpf)||'—'}</td></tr>
       <tr><td class="muted">WhatsApp</td><td class="n">${a.telefone?telBr(a.telefone):'<span style="color:var(--clock)">não cadastrado</span>'}</td></tr>
       <tr><td class="muted">Modalidade</td><td>${a.tipo==='aguas'?'Águas abertas':'Piscina'}</td></tr>
@@ -1591,18 +1615,18 @@ function enviar(texto,destinos){
     <button class="ghost full" style="margin-top:12px" onclick="fecharSheet()">Fechar</button>`);
 }
 function destinosTreino(t){
-  if(S.u.perfil==='tecnico')
+  if(ehGestor())
     return S.elenco.filter(a=>(t.para||[]).includes(a.id)).map(a=>({nome:a.nome,tel:a.telefone}));
   return S.tecnico?[{nome:S.tecnico.nome+' (técnico)',tel:S.tecnico.telefone}]:[];
 }
 function destinosProva(p){
-  if(S.u.perfil!=='tecnico')return S.tecnico?[{nome:S.tecnico.nome+' (técnico)',tel:S.tecnico.telefone}]:[];
+  if(!ehGestor())return S.tecnico?[{nome:S.tecnico.nome+' (técnico)',tel:S.tecnico.telefone}]:[];
   const ids=[...new Set((p.inscritos||[]).map(i=>i.atletaId).filter(Boolean))];
   return S.elenco.filter(a=>ids.includes(a.id)).map(a=>({nome:a.nome,tel:a.telefone}));
 }
 function compartilharTreino(){
   const t=S.treino; if(!t)return;
-  const alvo=S.u.perfil==='tecnico'?S.elenco.filter(a=>(t.para||[]).includes(a.id)):[S.u];
+  const alvo=ehGestor()?S.elenco.filter(a=>(t.para||[]).includes(a.id)):[S.u];
   let x=`*${t.titulo}* — ${brData(t.data)} · ${t.nivel||''}\n`;
   for(const b of t.blocos||[]){
     const ls=[];
