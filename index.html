@@ -770,7 +770,9 @@ function abrirConta(){
       ${S.tecnico?`Técnico vinculado: <b>${esc(S.tecnico.nome)}</b>.`:'Nenhum técnico vinculado a esta equipe ainda — os treinos aparecem assim que ele criar a conta com o mesmo nome de equipe.'}</div>`:''}
     <div class="sep"></div>
     <button class="full ghost" onclick="abrirModo()">Dados e backup</button>
-    <button class="full danger" style="margin-top:9px" onclick="sair()">Sair da conta</button>`);
+    <button class="full danger" style="margin-top:9px" onclick="sair()">Sair da conta</button>
+    <div class="sep"></div>
+    <button class="full ghost" style="color:var(--clock)" onclick="apagarMinhaConta()">Apagar minha conta…</button>`);
 }
 function abrirModo(){
   sheet(`<h2>Onde ficam os dados</h2>
@@ -1176,6 +1178,8 @@ function telaAtletaDetalhe(){
     <button class="full ${a.ativo===false?'':'danger'}" style="margin-top:9px" onclick="alternarAtivo('${a.id}')">
       ${a.ativo===false?'Reativar atleta':'Remover do app'}</button>
     <div class="xs muted" style="margin-top:8px">Remover desativa o acesso e tira o atleta das listas, sem apagar o histórico de treinos.</div>
+    <button class="full ghost" style="margin-top:12px;color:var(--clock)" onclick="apagarAtleta('${a.id}')">Apagar definitivamente…</button>
+    <div class="xs muted" style="margin-top:6px">Apagar tira o atleta e os dados dele de vez e libera o CPF (o login continua no Firebase).</div>
   </div><div style="height:20px"></div>`;
 }
 async function mudarNivel(id,n){
@@ -1193,6 +1197,74 @@ async function alternarAtivo(id){
 async function resetSenhaAtleta(id){
   const a=S.elenco.find(x=>x.id===id); if(!a)return;
   await pedirReset(a.email);
+}
+
+/* =====================================================================
+   APAGAR CONTAS
+   ===================================================================== */
+/* Apaga um documento de verdade (no Firestore) ou o esvazia (modo local). */
+async function apagarChave(k){
+  if(FB){ try{ await fdb.collection('kv').doc(fkey(k)).delete(); return true }catch(e){ console.warn('apagarChave',k,e.message); return false } }
+  return DB.set(k,null);
+}
+
+/* Qualquer um apaga a PRÓPRIA conta — login e dados. No modo em rede pede a
+   senha para reautenticar (o Firebase exige, e garante que é mesmo você). */
+function apagarMinhaConta(){
+  const u=S.u; if(!u)return;
+  sheet(`<h2>Apagar minha conta</h2>
+    <div class="note" style="margin:10px 0;border-color:var(--clock)">Isso apaga sua conta ${u.perfil==='tecnico'?'de técnico':''} e os seus dados desta equipe. <b>Não dá para desfazer.</b>
+    ${u.perfil==='tecnico'?' A equipe e os atletas continuam; a equipe fica sem técnico até alguém assumir.':''}</div>
+    ${FB?`<div class="field"><label>Confirme sua senha</label><input id="delPwd" type="password" placeholder="sua senha"></div>`:''}
+    <button class="full danger" style="margin-top:6px" onclick="confirmarApagarMinhaConta()">Apagar definitivamente</button>
+    <button class="full ghost" style="margin-top:8px" onclick="fecharSheet()">Cancelar</button>`);
+}
+async function confirmarApagarMinhaConta(){
+  const u=S.u; if(!u)return;
+  if(FB){
+    const senha=val('delPwd');
+    if(!senha)return toast('Digite sua senha para confirmar');
+    try{ await fauth.signInWithEmailAndPassword(u.email,senha); }   /* reautentica */
+    catch(e){ return toast(traduzErroFB(e.code)); }
+  }
+  try{
+    if(u.perfil==='tecnico'){
+      const eq=await DB.get(kEq(u.equipe));
+      if(eq&&eq.tecnicoEmail===u.email){ eq.tecnicoEmail=null; await DB.set(kEq(u.equipe),eq); }
+    }
+    const us=(await DB.get(kEqUsers(u.equipe))||[]).filter(e=>e!==u.email);
+    await DB.set(kEqUsers(u.equipe),us);
+    if(u.perfil!=='tecnico'&&u.cpf){                                 /* libera o CPF de volta */
+      const libs=await DB.get(kLib(u.equipe))||[];
+      const l=libs.find(x=>x.cpf===u.cpf); if(l){ l.usado=false; delete l.email; await DB.set(kLib(u.equipe),libs); }
+    }
+    if(u.perfil==='pro') await apagarChave(kPro(u.id));
+    await apagarChave(kUser(u.email));
+  }catch(e){ console.warn('apagar dados',e.message); }
+  if(FB){ try{ await fauth.currentUser.delete(); }catch(e){ console.warn('apagar login',e.message); } }
+  try{ localStorage.removeItem(PFX+'sessao'); }catch(e){}
+  S.u=null; S.vista='entrada'; S.perfilEscolhido=null; S.treino=null; S.comp=null; S.pilha=[];
+  fecharSheet(); toast('Conta apagada'); render();
+}
+
+/* Técnico apaga os DADOS de um atleta (o login dele só o Console remove). */
+function apagarAtleta(id){
+  const a=S.elenco.find(x=>x.id===id); if(!a)return;
+  sheet(`<h2>Apagar ${esc(prim(a.nome))}?</h2>
+    <div class="note" style="margin:10px 0;border-color:var(--clock)">Remove o atleta e os dados dele desta equipe e libera o CPF. O histórico de treinos é mantido.
+    ${FB?'<br><br><b>O login</b> (e-mail e senha) dele continua existindo no Firebase — para apagar também o login, entre no Console do Firebase › Authentication › Users.':''}</div>
+    <button class="full danger" onclick="confirmarApagarAtleta('${a.id}')">Apagar definitivamente</button>
+    <button class="full ghost" style="margin-top:8px" onclick="fecharSheet()">Cancelar</button>`);
+}
+async function confirmarApagarAtleta(id){
+  const a=S.elenco.find(x=>x.id===id); if(!a)return;
+  const us=(await DB.get(kEqUsers(S.u.equipe))||[]).filter(e=>e!==a.email);
+  await DB.set(kEqUsers(S.u.equipe),us);
+  if(a.cpf){ const libs=(await DB.get(kLib(S.u.equipe))||[]).filter(l=>l.cpf!==a.cpf); await DB.set(kLib(S.u.equipe),libs); }
+  if(a.perfil==='pro') await apagarChave(kPro(a.id));
+  await apagarChave(kUser(a.email));
+  S.atletaSel=null; if(S.pilha.length)S.pilha.pop();
+  await carregarDados(); fecharSheet(); toast('Atleta apagado'); render();
 }
 
 /* =====================================================================
@@ -1961,6 +2033,7 @@ async function compartilharRelatorio(){
    DEMONSTRAÇÃO
    ===================================================================== */
 function botaoDemo(){
+  if(FB)return'';   /* no modo em rede não há demonstração — só contas reais */
   return`<div class="card" style="border-style:dashed;background:none;box-shadow:none">
     <div class="eyebrow">demonstração</div>
     <p class="small muted" style="margin:6px 0 10px">Equipe A3 Swim Team já montada, com treinos, competição e dados. Entre sem cadastro para conhecer.</p>
