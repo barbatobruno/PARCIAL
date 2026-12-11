@@ -1,0 +1,166 @@
+rules_version = '2';
+
+/* =====================================================================
+   PARCIAL — regras de segurança do Firestore (proposta)
+
+   Modelo de dados do app: coleção única `kv`, um documento por chave.
+   O conteúdo fica em `v` (JSON em texto, que as regras não conseguem ler),
+   então o app passa a gravar ao lado alguns campos "abertos" que as
+   regras usam para decidir quem pode o quê:
+
+     u_<email>                 perfil      tipo:'u', uid, email, equipe, perfil, cpf, ativo
+     pro_<uid>                 dados PRO   equipePro            (sem `equipe`, para não vazar em listagens)
+     eq_<slug>                 equipe      equipe, tecnico      (sem codigoPro)
+     eq_<slug>_lib_<cpf>       liberação   equipeLib, usado, email
+     eq_<slug>_tridx | _cidx | _tr_<id> | _cmp_<id>
+                               conteúdo    equipe
+   Fora da `kv`:
+     segredos/pro              código mestre PRO (só pelo Console; ninguém lê)
+     convites/<uid>            prova de que o PRO digitou o código certo
+
+   Papéis: membro = tem perfil `u_` ativo na equipe; gestor = membro com
+   perfil técnico ou PRO (o PRO tem o "modo gestão").
+   ===================================================================== */
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /* ---------- quem está pedindo ---------- */
+    function logado() { return request.auth != null && request.auth.token.email != null; }
+    function meuEmail() { return request.auth.token.email.lower(); }
+    function kv(id) { return /databases/$(database)/documents/kv/$(id); }
+    function meuPerfilPath() { return kv('u_' + meuEmail()); }
+    function tenhoPerfil() { return logado() && exists(meuPerfilPath()); }
+    function eu() { return get(meuPerfilPath()).data; }
+    function membro(eq) {
+      return tenhoPerfil() && eu().uid == request.auth.uid && eu().equipe == eq && eu().ativo == true;
+    }
+    function gestor(eq) { return membro(eq) && eu().perfil in ['tecnico', 'pro']; }
+
+    /* ---------- ajudantes de escrita ---------- */
+    function novo() { return request.resource.data; }
+    function velho() { return resource.data; }
+    function naoMexeEm(campos) {
+      return !novo().diff(velho()).affectedKeys().hasAny(campos);
+    }
+    function conviteValido(eq) {
+      return exists(/databases/$(database)/documents/convites/$(request.auth.uid))
+        && get(/databases/$(database)/documents/convites/$(request.auth.uid)).data.equipe == eq;
+    }
+
+    /* ---------- tipo de documento pelo id ---------- */
+    function ehPerfil(id)   { return id.matches('u_.+'); }
+    function ehPro(id)      { return id.matches('pro_.+'); }
+    function ehEquipe(id)   { return id.matches('eq_[a-z0-9-]+'); }
+    function ehLib(id)      { return id.matches('eq_[a-z0-9-]+_lib_[0-9]{11}'); }
+    function ehConteudo(id) { return id.matches('eq_[a-z0-9-]+_(tridx|cidx|tr_.+|cmp_.+)'); }
+    function slugDe(id)     { return id.split('_')[1]; }
+    function cpfDe(id)      { return id.split('_')[3]; }
+
+    match /kv/{id} {
+
+      /* ---------------- LEITURA ---------------- */
+      allow get: if
+        // meu perfil (inclusive antes de existir) ou o de alguém da minha equipe
+        (ehPerfil(id) && logado() && (id == 'u_' + meuEmail()
+            || (resource != null && membro(velho().equipe))))
+        // meus dados PRO, ou os de um PRO da equipe que eu gerencio
+        || (ehPro(id) && logado() && (id == 'pro_' + request.auth.uid
+            || (resource != null && gestor(velho().equipePro))))
+        // a ficha da equipe: o cadastro precisa ver se ela existe
+        || (ehEquipe(id) && logado())
+        // uma liberação, pelo CPF exato: quem ainda está se cadastrando, o gestor,
+        // ou o próprio atleta dono dela (para devolvê-la ao apagar a conta)
+        || (ehLib(id) && logado() && (!tenhoPerfil() || gestor(slugDe(id))
+            || (resource != null && velho().email == meuEmail())))
+        // treinos e competições: só a equipe
+        || (ehConteudo(id) && membro(slugDe(id)));
+
+      // Consultas: só por equipe. pro_ e liberações não têm o campo `equipe`,
+      // então não aparecem para o atleta comum.
+      allow list: if membro(resource.data.get('equipe', '-'))
+                  || gestor(resource.data.get('equipeLib', '-'));
+
+      /* ---------------- CRIAÇÃO ---------------- */
+      allow create: if
+        // meu perfil, uma vez, amarrado ao meu uid e com a porta de entrada certa
+        (ehPerfil(id) && logado() && id == 'u_' + meuEmail()
+          && novo().tipo == 'u' && novo().uid == request.auth.uid
+          && novo().email == meuEmail() && novo().ativo == true
+          && novo().equipe is string && exists(kv('eq_' + novo().equipe))
+          && (
+               (novo().perfil == 'tecnico'
+                 && get(kv('eq_' + novo().equipe)).data.tecnico == meuEmail())
+            || (novo().perfil == 'pro' && conviteValido(novo().equipe))
+            || (novo().perfil == 'atleta' && novo().cpf is string
+                 && exists(kv('eq_' + novo().equipe + '_lib_' + novo().cpf))
+                 && get(kv('eq_' + novo().equipe + '_lib_' + novo().cpf)).data.email == meuEmail())
+          ))
+        // meus dados PRO
+        || (ehPro(id) && id == 'pro_' + request.auth.uid && tenhoPerfil()
+          && eu().perfil == 'pro' && novo().equipePro == eu().equipe
+          && !('equipe' in novo()))
+        // equipe nova: quem está se cadastrando como técnico, ou PRO com convite
+        || (ehEquipe(id) && logado() && !tenhoPerfil() && novo().equipe == slugDe(id)
+          && (novo().tecnico == meuEmail()
+              || (novo().tecnico == null && conviteValido(slugDe(id)))))
+        // liberação de CPF: só o gestor
+        || (ehLib(id) && gestor(slugDe(id)) && novo().equipeLib == slugDe(id)
+          && novo().usado == false && !('equipe' in novo()))
+        // treinos e competições: qualquer membro (atleta lança tempos)
+        || (ehConteudo(id) && membro(slugDe(id)) && novo().equipe == slugDe(id));
+
+      /* ---------------- ALTERAÇÃO ---------------- */
+      allow update: if
+        // perfil: ninguém troca equipe, papel, uid, CPF; só o gestor mexe em `ativo`
+        (ehPerfil(id) && naoMexeEm(['tipo', 'uid', 'email', 'equipe', 'perfil', 'cpf'])
+          && ((logado() && id == 'u_' + meuEmail() && velho().uid == request.auth.uid
+                && novo().ativo == velho().ativo)
+              || gestor(velho().equipe)))
+        // dados PRO: o dono, ou o gestor da equipe (resultados de competição)
+        || (ehPro(id) && naoMexeEm(['equipePro']) && !('equipe' in novo())
+          && (id == 'pro_' + request.auth.uid || gestor(velho().equipePro)))
+        // equipe: o gestor; ou alguém assume como técnico uma equipe sem técnico
+        || (ehEquipe(id) && naoMexeEm(['equipe'])
+          && (gestor(slugDe(id))
+              || (logado() && !tenhoPerfil() && velho().tecnico == null
+                  && novo().tecnico == meuEmail()
+                  && novo().diff(velho()).affectedKeys().hasOnly(['tecnico', 'v', 'at']))))
+        // liberação: o gestor; o atleta usa a dele no cadastro; e a devolve ao sair
+        || (ehLib(id) && naoMexeEm(['equipeLib']) && !('equipe' in novo())
+          && (gestor(slugDe(id))
+              || (logado() && !tenhoPerfil() && velho().usado == false
+                  && novo().usado == true && novo().email == meuEmail()
+                  && novo().diff(velho()).affectedKeys().hasOnly(['usado', 'email', 'v', 'at']))
+              || (membro(slugDe(id)) && velho().email == meuEmail()
+                  && novo().usado == false && novo().email == null
+                  && novo().diff(velho()).affectedKeys().hasOnly(['usado', 'email', 'v', 'at']))))
+        // treinos e competições
+        || (ehConteudo(id) && membro(slugDe(id)) && naoMexeEm(['equipe']));
+
+      /* ---------------- EXCLUSÃO ---------------- */
+      allow delete: if
+           (ehPerfil(id) && ((logado() && id == 'u_' + meuEmail()) || gestor(velho().equipe)))
+        || (ehPro(id) && (id == 'pro_' + request.auth.uid || gestor(velho().equipePro)))
+        || (ehLib(id) && gestor(slugDe(id)))
+        || (ehConteudo(id) && gestor(slugDe(id)));
+      // ficha da equipe não se apaga pelo app; tok_ e qualquer outra chave: negado
+    }
+
+    /* PRO prova o código mestre sem que ele fique no JavaScript público. */
+    match /convites/{uid} {
+      allow create: if logado() && uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['codigo', 'equipe'])
+        && request.resource.data.equipe is string
+        && request.resource.data.codigo == get(/databases/$(database)/documents/segredos/pro).data.codigo;
+      allow read, update, delete: if false;
+    }
+
+    /* Só pelo Console do Firebase. */
+    match /segredos/{doc} {
+      allow read, write: if false;
+    }
+
+    /* Todo o resto: fechado. */
+  }
+}
