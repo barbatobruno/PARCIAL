@@ -174,10 +174,14 @@ svg.chart{width:100%;height:auto;display:block}
    ===================================================================== */
 const VER='v08';
 /* ─────────────────────────────────────────────────────────────
-   CÓDIGO MESTRE DO PERFIL PRO — troque este valor para revogar
-   o acesso ou liberar para outra pessoa. Independe do técnico.
+   CÓDIGO MESTRE DO PERFIL PRO
+   Modo em rede (Firebase): o código NÃO fica aqui. Ele mora no
+   documento segredos/pro (campo "codigo", em MAIÚSCULAS), criado
+   pelo Console do Firebase; as regras conferem e ninguém o lê.
+   Para revogar, troque o valor lá.
+   Modo local/teste: vale o código abaixo (não é segredo).
    ───────────────────────────────────────────────────────────── */
-const CODIGO_PRO='BARBATO-PRO-2026';
+const CODIGO_PRO_LOCAL='PRO-LOCAL';
 
 /* ---------- armazenamento (nuvem do app, com reserva em memória) ---------- */
 const MEM={};
@@ -215,6 +219,25 @@ const PFX='parcial_';
 /* Firestore não aceita '/' em id de documento; as chaves do app não têm,
    mas trocamos por precaução. */
 const fkey=k=>k.replace(/\//g,'∕');
+/* Campos "abertos" gravados ao lado de v (JSON). São eles que as regras
+   do Firestore (firestore.rules) leem para isolar usuários e equipes.
+   Não mude sem mudar as regras junto. */
+function metaDe(k,v,equipePro){
+  if(k.startsWith('u_'))return{tipo:'u',uid:v?.id||null,email:v?.email||null,equipe:v?.equipe||null,
+    perfil:v?.perfil||null,cpf:v?.cpf||'',ativo:v?.ativo!==false};
+  if(k.startsWith('pro_'))return{equipePro:equipePro||S.u?.equipe||null};
+  let m=k.match(/^eq_([a-z0-9-]+)_lib_(\d+)$/);
+  if(m)return{equipeLib:m[1],usado:!!v?.usado,email:v?.email||null};
+  m=k.match(/^eq_([a-z0-9-]+)$/);
+  if(m)return{equipe:m[1],tecnico:v?.tecnicoEmail||null};
+  m=k.match(/^eq_([a-z0-9-]+)_/);
+  if(m)return{equipe:m[1]};
+  return{};
+}
+function gravarKv(k,v,equipePro){
+  return fdb.collection('kv').doc(fkey(k)).set({v:JSON.stringify(v),...metaDe(k,v,equipePro),
+    at:firebase.firestore.FieldValue.serverTimestamp()});
+}
 const DB={
   async get(k,sh=true){
     if(FB){
@@ -229,15 +252,8 @@ const DB={
   async set(k,v,sh=true){
     if(FB){
       if(k==='sessao'){try{localStorage.setItem(PFX+'sessao',JSON.stringify(v));return true}catch(e){return false}}
-      try{
-        await fdb.collection('kv').doc(fkey(k)).set({
-          v:JSON.stringify(v),
-          dono:k.startsWith('pro_')?(fauth.currentUser?fauth.currentUser.uid:null):null,
-          equipe:k.startsWith('eq_')?k.split('_')[1]:null,
-          at:firebase.firestore.FieldValue.serverTimestamp()
-        });
-        return true;
-      }catch(e){toast('Falha ao salvar');console.warn('DB.set',k,e.message);return false}
+      try{ await gravarKv(k,v); return true; }
+      catch(e){toast('Falha ao salvar');console.warn('DB.set',k,e.message);return false}
     }
     if(NUVEM){try{await window.storage.set(k,JSON.stringify(v),sh);return true}catch(e){toast('Falha ao salvar');return false}}
     if(LOCAL){try{localStorage.setItem(PFX+k,JSON.stringify(v));return true}
@@ -287,6 +303,50 @@ const kCIdx=eq=>`eq_${eq}_cidx`;
 const kCmp=(eq,id)=>`eq_${eq}_cmp_${id}`;
 const kPro=uid=>`pro_${uid}`;                 /* {pbs,garmin,seco,resultados} */
 const kTok=t=>`tok_${t}`;
+const kLibCpf=(eq,cpf)=>`eq_${eq}_lib_${cpf}`;  /* em rede: uma liberação por documento */
+
+/* Liberações de CPF e lista de membros. No modo local continuam como listas
+   (eq_<slug>_libs / eq_<slug>_users). Em rede, cada CPF é um documento e o
+   elenco sai de uma consulta por equipe, para que as regras do Firestore
+   possam esconder os CPFs de quem não é gestor. */
+const LIB={
+  async todas(eq){
+    if(!FB)return await DB.get(kLib(eq))||[];
+    try{const q=await fdb.collection('kv').where('equipeLib','==',eq).get();
+      return q.docs.map(d=>JSON.parse(d.data().v)).filter(Boolean)}
+    catch(e){console.warn('LIB.todas',e.message);return[]}
+  },
+  async uma(eq,cpf){
+    if(FB)return DB.get(kLibCpf(eq,cpf));
+    return (await DB.get(kLib(eq))||[]).find(l=>l.cpf===cpf)||null;
+  },
+  async gravar(eq,lib){
+    if(FB)return DB.set(kLibCpf(eq,lib.cpf),lib);
+    const libs=await DB.get(kLib(eq))||[]; const i=libs.findIndex(l=>l.cpf===lib.cpf);
+    if(i>=0)libs[i]=lib; else libs.push(lib);
+    return DB.set(kLib(eq),libs);
+  },
+  async remover(eq,cpf){
+    if(FB)return apagarChave(kLibCpf(eq,cpf));
+    return DB.set(kLib(eq),(await DB.get(kLib(eq))||[]).filter(l=>l.cpf!==cpf));
+  }
+};
+const MEMBROS={
+  async perfis(eq){
+    if(FB){
+      try{const q=await fdb.collection('kv').where('tipo','==','u').where('equipe','==',eq).get();
+        return q.docs.map(d=>JSON.parse(d.data().v)).filter(Boolean)}
+      catch(e){console.warn('MEMBROS.perfis',e.message);return[]}
+    }
+    const out=[];
+    for(const em of (await DB.get(kEqUsers(eq))||[])){const u=await DB.get(kUser(em)); if(u)out.push(u)}
+    return out;
+  },
+  async entrar(eq,email){ if(FB)return; const us=await DB.get(kEqUsers(eq))||[];
+    if(!us.includes(email)){us.push(email);await DB.set(kEqUsers(eq),us)} },
+  async sair(eq,email){ if(FB)return;
+    await DB.set(kEqUsers(eq),(await DB.get(kEqUsers(eq))||[]).filter(e=>e!==email)) }
+};
 
 /* ---------- estado ---------- */
 const S={
@@ -455,42 +515,46 @@ async function cadastrarFB(dados){
 
   let eq=await DB.get(kEq(eqSlug));
   let nivelFinal=nivel||'Master';
+  /* Só a ficha da equipe; índices de treino/competição nascem na primeira
+     gravação (o app já trata a ausência). As regras exigem esta ordem:
+     ficha da equipe → perfil → resto. */
   async function criarEquipe(dono){
-    const nova={slug:eqSlug,nome:equipe.trim(),criadoEm:Date.now(),tecnicoEmail:dono,codigoPro:CODIGO_PRO};
-    await DB.set(kEq(eqSlug),nova); await DB.set(kLib(eqSlug),[]);
-    await DB.set(kTrIdx(eqSlug),[]); await DB.set(kCIdx(eqSlug),[]);
+    const nova={slug:eqSlug,nome:equipe.trim(),criadoEm:Date.now(),tecnicoEmail:dono};
+    if(!await DB.set(kEq(eqSlug),nova))return null;
     return nova;
   }
 
   if(perfil==='tecnico'){
-    if(!eq)eq=await criarEquipe(em);
-    else if(!eq.tecnicoEmail){eq.tecnicoEmail=em;await DB.set(kEq(eqSlug),eq)}
+    if(!eq){ eq=await criarEquipe(em); if(!eq)return abortar('Não foi possível criar a equipe'); }
+    else if(!eq.tecnicoEmail){eq.tecnicoEmail=em; if(!await DB.set(kEq(eqSlug),eq))return abortar('Não foi possível assumir a equipe')}
+    else return abortar('Esta equipe já tem técnico');
   }else if(perfil==='pro'){
+    /* O código é conferido pelas regras contra segredos/pro; o app não o conhece. */
     const cod=(codigoPro||'').toUpperCase().replace(/\s/g,'');
-    const aceito=cod===CODIGO_PRO.toUpperCase()||(eq&&eq.codigoPro&&cod===String(eq.codigoPro).toUpperCase());
-    if(!aceito)return abortar('Código PRO inválido');
-    if(!eq)eq=await criarEquipe(null);
+    try{ await fdb.collection('convites').doc(cred.user.uid).set({codigo:cod,equipe:eqSlug}); }
+    catch(e){ return abortar('Código PRO inválido'); }
+    if(!eq){ eq=await criarEquipe(null); if(!eq)return abortar('Não foi possível criar a equipe'); }
     nivelFinal='Master';
   }else{
     if(!eq)return abortar('Equipe não encontrada. Confira o nome com seu técnico.');
     if(!cpfValido(cpf))return abortar('CPF inválido');
-    const libs=await DB.get(kLib(eqSlug))||[];
-    const lib=libs.find(l=>l.cpf===cpfLimpo(cpf));
+    const lib=await LIB.uma(eqSlug,cpfLimpo(cpf));
     if(!lib)return abortar('CPF não liberado pelo técnico');
     if(lib.usado)return abortar('Este CPF já tem conta ativa');
     nivelFinal=lib.nivel||'Master';
-    lib.usado=true; lib.email=em; await DB.set(kLib(eqSlug),libs);
+    lib.usado=true; lib.email=em;
+    if(!await LIB.gravar(eqSlug,lib))return abortar('Não foi possível usar a liberação');
   }
 
   /* o id do perfil é o uid do Firebase — é ele que amarra a privacidade
-     dos dados PRO (só o dono lê pro_<uid>). */
+     dos dados PRO (só o dono e o gestor da equipe leem pro_<uid>). */
   const u={id:cred.user.uid,perfil,equipe:eqSlug,equipeNome:eq?eq.nome:equipe.trim(),nome:nome.trim(),
     email:em,nascimento,idade:id,telefone:soDig(telefone),
     tipo:perfil==='tecnico'?null:(tipo||'piscina'),cpf:cpfLimpo(cpf||''),
     nivel:perfil==='tecnico'?null:nivelFinal,ativo:true,criadoEm:Date.now()};
-  await DB.set(kUser(u.email),u);
-  const us=await DB.get(kEqUsers(eqSlug))||[]; if(!us.includes(u.email)){us.push(u.email);await DB.set(kEqUsers(eqSlug),us)}
+  if(!await DB.set(kUser(u.email),u))return abortar('Não foi possível criar o perfil');
   await entrarSessao(u);
+  if(perfil==='pro')await salvarPro();   /* cria pro_<uid> já com a equipe */
   toast('Conta criada. Bem-vindo!');
 }
 
@@ -522,7 +586,7 @@ async function cadastrar(dados){
   let nivelFinal=nivel||'Master';
 
   async function criarEquipe(dono){
-    const nova={slug:eqSlug,nome:equipe.trim(),criadoEm:Date.now(),tecnicoEmail:dono,codigoPro:CODIGO_PRO};
+    const nova={slug:eqSlug,nome:equipe.trim(),criadoEm:Date.now(),tecnicoEmail:dono,codigoPro:CODIGO_PRO_LOCAL};
     await DB.set(kEq(eqSlug),nova); await DB.set(kLib(eqSlug),[]);
     await DB.set(kTrIdx(eqSlug),[]); await DB.set(kCIdx(eqSlug),[]);
     return nova;
@@ -534,7 +598,7 @@ async function cadastrar(dados){
   }else if(perfil==='pro'){
     /* O PRO não depende de liberação do técnico: a tranca é o código mestre. */
     const cod=(codigoPro||'').toUpperCase().replace(/\s/g,'');
-    const aceito=cod===CODIGO_PRO.toUpperCase()||(eq&&eq.codigoPro&&cod===String(eq.codigoPro).toUpperCase());
+    const aceito=cod===CODIGO_PRO_LOCAL||(eq&&eq.codigoPro&&cod===String(eq.codigoPro).toUpperCase());
     if(!aceito)return toast('Código PRO inválido');
     if(!eq)eq=await criarEquipe(null);   /* equipe nasce sem técnico; ele entra depois */
     nivelFinal='Master';
@@ -555,7 +619,7 @@ async function cadastrar(dados){
     tipo:perfil==='tecnico'?null:(tipo||'piscina'),cpf:cpfLimpo(cpf||''),nivel:perfil==='tecnico'?null:nivelFinal,
     ativo:true,criadoEm:Date.now()};
   await DB.set(kUser(u.email),u);
-  const us=await DB.get(kEqUsers(eqSlug))||[]; us.push(u.email); await DB.set(kEqUsers(eqSlug),us);
+  await MEMBROS.entrar(eqSlug,u.email);
   await entrarSessao(u);
   toast('Conta criada. Bem-vindo!');
 }
@@ -581,6 +645,7 @@ function alternarGestao(){
 }
 async function sair(){
   await DB.set('sessao',null,false);
+  if(_fbSnap){_fbSnap();_fbSnap=null}
   if(FB){try{await fauth.signOut()}catch(e){}}
   S.u=null;S.vista='entrada';S.perfilEscolhido=null;S.treino=null;S.comp=null;S.pilha=[];fecharSheet();render();
 }
@@ -631,10 +696,8 @@ async function carregarDados(){
   const eq=S.u.equipe;
   S.tridx=await DB.get(kTrIdx(eq))||[];
   S.cidx=await DB.get(kCIdx(eq))||[];
-  S.libs=await DB.get(kLib(eq))||[];
-  const emails=await DB.get(kEqUsers(eq))||[];
-  const elenco=[];
-  for(const em of emails){const u=await DB.get(kUser(em)); if(u&&u.perfil!=='tecnico')elenco.push(u)}
+  S.libs=(S.u.perfil==='tecnico'||S.u.perfil==='pro')?await LIB.todas(eq):[];
+  const elenco=(await MEMBROS.perfis(eq)).filter(u=>u.perfil!=='tecnico');
   S.elenco=elenco.sort((a,b)=>a.nome.localeCompare(b.nome));
   const meus=ehGestor()?S.tridx:S.tridx.filter(t=>(t.para||[]).includes(S.u.id));
   if(meus[0])S.treino=await DB.get(kTr(eq,meus[0].id));
@@ -654,8 +717,9 @@ setInterval(()=>{if(S.u&&!S.escrevendo)sincronizar(true)},12000);
    gravações. Fica ligada uma vez, após o login. */
 let _fbSnap=null,_fbTimer=null;
 function ligarSincronia(){
-  if(!FB||_fbSnap)return;
-  _fbSnap=fdb.collection('kv').onSnapshot(s=>{
+  if(!FB||_fbSnap||!S.u)return;
+  /* só os documentos da própria equipe: é o que as regras permitem listar */
+  _fbSnap=fdb.collection('kv').where('equipe','==',S.u.equipe).onSnapshot(s=>{
     if(s.metadata.hasPendingWrites||S.escrevendo)return;
     clearTimeout(_fbTimer); _fbTimer=setTimeout(()=>{if(S.u&&!S.escrevendo)sincronizar(true)},350);
   },e=>console.warn('sync',e.message));
@@ -780,7 +844,7 @@ function abrirConta(){
     <div class="field"><label>Trocar senha</label><input id="acA" type="password" placeholder="senha atual"></div>
     <div class="grid2"><input id="acB" type="password" placeholder="nova"><input id="acC" type="password" placeholder="repita"></div>
     <button class="full" style="margin-top:10px" onclick="trocarSenha()">Salvar nova senha</button>
-    ${u.perfil==='tecnico'?`<div class="sep"></div><div class="xs muted">Código da equipe: <b class="t">${esc(S.eq?.codigoPro||'—')}</b></div>`:''}
+    ${u.perfil==='tecnico'&&!FB?`<div class="sep"></div><div class="xs muted">Código da equipe: <b class="t">${esc(S.eq?.codigoPro||'—')}</b></div>`:''}
     ${u.perfil==='pro'?`<div class="sep"></div>
       <div class="note">Conta PRO independente. Ela não depende de liberação do técnico e continua funcionando mesmo que você troque de equipe.
       ${S.tecnico?`Técnico vinculado: <b>${esc(S.tecnico.nome)}</b>.`:'Nenhum técnico vinculado a esta equipe ainda — os treinos aparecem assim que ele criar a conta com o mesmo nome de equipe.'}</div>`:''}
@@ -1154,15 +1218,14 @@ async function salvarLib(){
   const nome=val('lbNome'),cpf=val('lbCpf'),nivel=document.getElementById('lbNivel').value;
   if(!nome)return toast('Informe o nome');
   if(!cpfValido(cpf))return toast('CPF inválido');
-  const libs=await DB.get(kLib(S.u.equipe))||[];
-  if(libs.some(l=>l.cpf===cpfLimpo(cpf)))return toast('Este CPF já está liberado');
-  libs.push({cpf:cpfLimpo(cpf),nome,nivel,usado:false,em:Date.now()});
-  await DB.set(kLib(S.u.equipe),libs); S.libs=libs;
+  if(await LIB.uma(S.u.equipe,cpfLimpo(cpf)))return toast('Este CPF já está liberado');
+  if(!await LIB.gravar(S.u.equipe,{cpf:cpfLimpo(cpf),nome,nivel,usado:false,em:Date.now()}))return;
+  S.libs=await LIB.todas(S.u.equipe);
   fecharSheet(); toast('CPF liberado'); render();
 }
 async function removerLib(cpf){
-  const libs=(await DB.get(kLib(S.u.equipe))||[]).filter(l=>l.cpf!==cpf);
-  await DB.set(kLib(S.u.equipe),libs); S.libs=libs; toast('Liberação removida'); render();
+  await LIB.remover(S.u.equipe,cpf);
+  S.libs=await LIB.todas(S.u.equipe); toast('Liberação removida'); render();
 }
 
 function telaAtletaDetalhe(){
@@ -1209,8 +1272,7 @@ function telaAtletaDetalhe(){
 async function mudarNivel(id,n){
   const a=S.elenco.find(x=>x.id===id); if(!a)return;
   a.nivel=n; await DB.set(kUser(a.email),a);
-  const libs=await DB.get(kLib(S.u.equipe))||[];
-  const l=libs.find(x=>x.cpf===a.cpf); if(l){l.nivel=n;await DB.set(kLib(S.u.equipe),libs)}
+  const l=a.cpf?await LIB.uma(S.u.equipe,a.cpf):null; if(l){l.nivel=n;await LIB.gravar(S.u.equipe,l)}
   toast('Nível atualizado'); render();
 }
 async function alternarAtivo(id){
@@ -1230,6 +1292,40 @@ async function resetSenhaAtleta(id){
 async function apagarChave(k){
   if(FB){ try{ await fdb.collection('kv').doc(fkey(k)).delete(); return true }catch(e){ console.warn('apagarChave',k,e.message); return false } }
   return DB.set(k,null);
+}
+
+/* MIGRAÇÃO ÚNICA para as regras novas do Firestore (firestore.rules).
+   Rodar UMA vez, ANTES de publicar as regras, com as regras antigas ainda
+   abertas: entre no app publicado, abra o console do navegador (F12) e
+   digite  await migrarParaRegras()
+   - regrava todo documento da kv com os campos abertos que as regras leem;
+   - transforma cada lista eq_<slug>_libs em um documento por CPF;
+   - apaga eq_<slug>_users (o elenco agora vem de consulta) e os tok_;
+   - tira o codigoPro da ficha das equipes. */
+async function migrarParaRegras(){
+  if(!FB)return 'Só no modo em rede.';
+  const snap=await fdb.collection('kv').get();
+  const lerV=d=>{try{return JSON.parse(d.data().v)}catch(e){return undefined}};
+  const equipeDoUid={};
+  snap.docs.forEach(d=>{ if(d.id.startsWith('u_')){const u=lerV(d); if(u&&u.id)equipeDoUid[u.id]=u.equipe} });
+  let n=0,apagados=0; const avisos=[];
+  for(const d of snap.docs){
+    const k=d.id, v=lerV(d);
+    if(v===undefined){avisos.push('ilegível: '+k);continue}
+    if(k.startsWith('tok_')||/^eq_[a-z0-9-]+_users$/.test(k)){await d.ref.delete();apagados++;continue}
+    const m=k.match(/^eq_([a-z0-9-]+)_libs$/);
+    if(m){ for(const l of (v||[]))if(l&&l.cpf){await gravarKv(kLibCpf(m[1],l.cpf),l);n++}
+      await d.ref.delete(); apagados++; continue }
+    if(k.startsWith('pro_')){
+      const eq=equipeDoUid[k.slice(4)];
+      if(!eq){avisos.push('PRO sem perfil (ficou como está): '+k);continue}
+      await gravarKv(k,v,eq); n++; continue;
+    }
+    if(/^eq_[a-z0-9-]+$/.test(k)&&v&&v.codigoPro)delete v.codigoPro;
+    await gravarKv(k,v); n++;
+  }
+  console.log('Migração:',n,'gravados,',apagados,'apagados',avisos);
+  return `${n} documentos gravados, ${apagados} apagados${avisos.length?', '+avisos.length+' avisos (veja acima)':''}.`;
 }
 
 /* Qualquer um apaga a PRÓPRIA conta — login e dados. No modo em rede pede a
@@ -1256,11 +1352,9 @@ async function confirmarApagarMinhaConta(){
       const eq=await DB.get(kEq(u.equipe));
       if(eq&&eq.tecnicoEmail===u.email){ eq.tecnicoEmail=null; await DB.set(kEq(u.equipe),eq); }
     }
-    const us=(await DB.get(kEqUsers(u.equipe))||[]).filter(e=>e!==u.email);
-    await DB.set(kEqUsers(u.equipe),us);
+    await MEMBROS.sair(u.equipe,u.email);
     if(u.perfil!=='tecnico'&&u.cpf){                                 /* libera o CPF de volta */
-      const libs=await DB.get(kLib(u.equipe))||[];
-      const l=libs.find(x=>x.cpf===u.cpf); if(l){ l.usado=false; delete l.email; await DB.set(kLib(u.equipe),libs); }
+      const l=await LIB.uma(u.equipe,u.cpf); if(l){ l.usado=false; delete l.email; await LIB.gravar(u.equipe,l); }
     }
     if(u.perfil==='pro') await apagarChave(kPro(u.id));
     await apagarChave(kUser(u.email));
@@ -1282,9 +1376,8 @@ function apagarAtleta(id){
 }
 async function confirmarApagarAtleta(id){
   const a=S.elenco.find(x=>x.id===id); if(!a)return;
-  const us=(await DB.get(kEqUsers(S.u.equipe))||[]).filter(e=>e!==a.email);
-  await DB.set(kEqUsers(S.u.equipe),us);
-  if(a.cpf){ const libs=(await DB.get(kLib(S.u.equipe))||[]).filter(l=>l.cpf!==a.cpf); await DB.set(kLib(S.u.equipe),libs); }
+  await MEMBROS.sair(S.u.equipe,a.email);
+  if(a.cpf) await LIB.remover(S.u.equipe,a.cpf);
   if(a.perfil==='pro') await apagarChave(kPro(a.id));
   await apagarChave(kUser(a.email));
   S.atletaSel=null; if(S.pilha.length)S.pilha.pop();
